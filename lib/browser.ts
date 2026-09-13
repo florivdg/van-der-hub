@@ -1,158 +1,166 @@
-import type { Context } from '@hono/hono'
-import { effect, effectScope, signal } from 'alien-signals'
-import { desc, gt, sql } from 'drizzle-orm'
-import { z } from 'zod'
-import { db } from './db/index.ts'
-import { browsersTable } from './db/schema.ts'
+import { readJson } from './http.ts'
+import { query } from './turso.ts'
 
-/// The key used to store the default browser in Deno.Kv
-const KV_KEY = ['default_browser']
+/// The browser used when no entry has been stored yet
+const DEFAULT_BROWSER = 'com.apple.Safari'
 
-/// Initialize the default browser value from Deno.Kv
-const stored = await loadFromKv()
+/// How often a comment is sent to live clients, so proxies keep the connections open and disconnected clients get dropped (in seconds)
+const HEARTBEAT_SECONDS = 25
 
-// Store browser in reactive signal
-const browser = signal(stored)
-
-// Create a BroadcastChannel to communicate with other edge instances
-const channel = new BroadcastChannel('earth')
-
-// Handle messages from other edge instances
-channel.onmessage = (event) => {
-  if (event.data === browser()) return
-  browser(event.data)
+/// A browser entry as stored in the browsers table
+type BrowserEntry = {
+  id: number
+  browserKey: string
+  machineKey: string
+  /// Unix timestamp in seconds
+  createdAt: number
 }
 
-// Subscribe to changes to the default browser using effect
-effect(async () => {
-  const newValue = browser()
-  channel.postMessage(newValue)
+/// The current default browser and the id of its entry, initialized from the most recent entry
+let { id: currentId, browserKey: current } = await loadLatestBrowser()
 
-  const db = await Deno.openKv()
-  await db.set(KV_KEY, newValue)
-  console.log(`Updated default browser to ${newValue}`)
+/// Streams of all connected live clients
+const liveClients = new Set<ReadableStreamDefaultController<string>>()
+
+/**
+ * Send a chunk to all live clients, dropping the ones that disconnected
+ * @param chunk The server-sent events chunk
+ */
+const broadcast = (chunk: string) => {
+  for (const client of liveClients) {
+    try {
+      client.enqueue(chunk)
+    } catch {
+      liveClients.delete(client)
+    }
+  }
+}
+
+// Send a heartbeat comment to all live clients
+setInterval(() => broadcast(': ping\n\n'), HEARTBEAT_SECONDS * 1000)
+
+/**
+ * End all live streams, so their connections can close on shutdown
+ */
+export const closeLiveClients = () => {
+  for (const client of liveClients) {
+    try {
+      client.close()
+    } catch {
+      // The client already disconnected
+    }
+  }
+  liveClients.clear()
+}
+
+/**
+ * Load the most recently stored browser from Turso
+ * @returns The id and bundle identifier of the latest entry, id 0 if none has been stored yet
+ */
+async function loadLatestBrowser(): Promise<Pick<BrowserEntry, 'id' | 'browserKey'>> {
+  const [latest] = await query<Pick<BrowserEntry, 'id' | 'browserKey'>>(
+    'SELECT id, browserKey FROM browsers ORDER BY id DESC LIMIT 1',
+  )
+  return latest ?? { id: 0, browserKey: DEFAULT_BROWSER }
+}
+
+/**
+ * Update the current browser and notify all live clients if it changed
+ * @param entry The newly stored entry, ignored if a newer one was stored concurrently
+ */
+const setCurrentBrowser = ({ id, browserKey }: Pick<BrowserEntry, 'id' | 'browserKey'>) => {
+  if (id <= currentId) return
+  currentId = id
+  if (browserKey === current) return
+  current = browserKey
+  broadcast(`data: ${browserKey}\n\n`)
+  console.log(`Updated default browser to ${browserKey}`)
+}
+
+/**
+ * Sync the current browser with the most recently stored entry
+ */
+const syncWithLatestEntry = async () => setCurrentBrowser(await loadLatestBrowser())
+
+/**
+ * Serialize an entry for API responses, with createdAt as ISO string
+ * @param entry The entry as stored in Turso
+ */
+const toResponseEntry = (entry: BrowserEntry) => ({
+  ...entry,
+  createdAt: new Date(entry.createdAt * 1000).toISOString(),
 })
 
 /**
- * Initialize the default browser value from the Deno.Kv storage
- * @returns The bundle identifier of my default browser
+ * Increment the count of a key in a distribution
+ * @param distribution The counts keyed by name
+ * @param key The key to count
  */
-async function loadFromKv(): Promise<string> {
-  const db = await Deno.openKv()
-  const storedValue = await db.get<string>(KV_KEY, { consistency: 'eventual' })
-
-  if (storedValue.value !== null) {
-    return storedValue.value
-  }
-
-  /// Set the initial value if not present
-  const initialValue = 'com.apple.Safari'
-  await db.set(KV_KEY, initialValue)
-  return initialValue
+const increment = (distribution: Record<string, number>, key: string) => {
+  distribution[key] = (distribution[key] || 0) + 1
 }
 
 /**
- * Handle the GET /browser request
- * @param c The Hono context
+ * Handle the GET /browser/get request
  */
-export const handleGetBrowser = (c: Context) => c.json({ browser: browser() })
+export const handleGetBrowser = () => Response.json({ browser: current })
 
 /**
  * Handle the GET /browser/history request
- * @param c The Hono context
+ * @param req The incoming request
  */
-export const handleGetBrowserHistory = async (c: Context) => {
-  const limit = c.req.query('limit')
-  const entries = await db
-    .select()
-    .from(browsersTable)
-    .orderBy(desc(browsersTable.createdAt))
-    .limit(limit ? Number(limit) : 10)
-  return c.json(entries)
+export const handleGetBrowserHistory = async (req: Request) => {
+  const limit = Number(new URL(req.url).searchParams.get('limit') || 10)
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    return Response.json({ error: 'Invalid limit parameter: must be an integer >= 1' }, { status: 400 })
+  }
+
+  const entries = await query<BrowserEntry>(
+    'SELECT id, browserKey, machineKey, createdAt FROM browsers ORDER BY id DESC LIMIT ?',
+    [limit],
+  )
+  return Response.json(entries.map(toResponseEntry))
 }
 
 /**
  * Handle the GET /browser/stats request
- * @param c The Hono context
+ * @param req The incoming request
  */
-export const handleGetBrowserStats = async (c: Context) => {
-  // Get and validate the days query parameter using zod
-  const daysParam = c.req.query('days')
-  let threshold: number
-  let effectiveDays: number | string
-
-  if (daysParam) {
-    const daysSchema = z.union([z.literal('all'), z.preprocess((val) => Number(val), z.number().int().min(1))])
-    const parsed = daysSchema.safeParse(daysParam)
-    if (!parsed.success) {
-      c.status(400)
-      return c.json({ error: 'Invalid days parameter: must be "all" or an integer >= 1' })
-    }
-    if (parsed.data === 'all') {
-      threshold = 0
-      effectiveDays = 'all'
-    } else {
-      threshold = Math.floor(Date.now() / 1000) - parsed.data * 86400
-      effectiveDays = parsed.data
-    }
-  } else {
-    threshold = Math.floor(Date.now() / 1000) - 30 * 86400
-    effectiveDays = 30
+export const handleGetBrowserStats = async (req: Request) => {
+  // Get and validate the days query parameter, defaulting to 30
+  const daysParam = new URL(req.url).searchParams.get('days') || '30'
+  const days = daysParam === 'all' ? 'all' : Number(daysParam)
+  if (days !== 'all' && (!Number.isSafeInteger(days) || days < 1)) {
+    return Response.json({ error: 'Invalid days parameter: must be "all" or an integer >= 1' }, { status: 400 })
   }
-
-  // Build the query
-  const query = db
-    .select()
-    .from(browsersTable)
-    .orderBy(desc(browsersTable.createdAt))
-    .where(gt(browsersTable.createdAt, sql`${threshold}`))
+  const threshold = days === 'all' ? 0 : Math.floor(Date.now() / 1000) - days * 86400
 
   // Execute the query
-  const entries = await query.all()
-
-  // Compute browser distribution: count of each browserKey.
-  const browserDistribution = entries.reduce(
-    (acc, entry) => {
-      acc[entry.browserKey] = (acc[entry.browserKey] || 0) + 1
-      return acc
-    },
-    {} as Record<string, number>,
+  const entries = await query<Omit<BrowserEntry, 'id'>>(
+    'SELECT browserKey, machineKey, createdAt FROM browsers WHERE createdAt > ? ORDER BY createdAt DESC',
+    [threshold],
   )
 
-  // Compute machine (Mac) distribution: count of each machineKey.
-  const machineDistribution = entries.reduce(
-    (acc, entry) => {
-      acc[entry.machineKey] = (acc[entry.machineKey] || 0) + 1
-      return acc
-    },
-    {} as Record<string, number>,
-  )
+  // Count browsers overall, per machine, per machine and browser, and per day and browser
+  const browserDistribution: Record<string, number> = {}
+  const machineDistribution: Record<string, number> = {}
+  const machineBrowserDistribution: Record<string, Record<string, number>> = {}
+  const timeSeriesDistribution: Record<string, Record<string, number>> = {}
+  for (const { browserKey, machineKey, createdAt } of entries) {
+    const day = new Date(createdAt * 1000).toISOString().split('T')[0]
+    machineBrowserDistribution[machineKey] ??= {}
+    timeSeriesDistribution[day] ??= {}
 
-  // Compute browser distribution separated by machines
-  const machineBrowserDistribution = entries.reduce(
-    (acc, entry) => {
-      if (!acc[entry.machineKey]) acc[entry.machineKey] = {}
-      acc[entry.machineKey][entry.browserKey] = (acc[entry.machineKey][entry.browserKey] || 0) + 1
-      return acc
-    },
-    {} as Record<string, Record<string, number>>,
-  )
-
-  // Compute time series distribution: browser usage for each day, separated by browser
-  const timeSeriesDistribution = entries.reduce(
-    (acc, entry) => {
-      const day = new Date(Number(entry.createdAt)).toISOString().split('T')[0]
-      if (!acc[day]) acc[day] = {}
-      acc[day][entry.browserKey] = (acc[day][entry.browserKey] || 0) + 1
-      return acc
-    },
-    {} as Record<string, Record<string, number>>,
-  )
+    increment(browserDistribution, browserKey)
+    increment(machineDistribution, machineKey)
+    increment(machineBrowserDistribution[machineKey], browserKey)
+    increment(timeSeriesDistribution[day], browserKey)
+  }
 
   // Return all the stats as JSON.
-  return c.json({
+  return Response.json({
     totalEntries: entries.length,
-    days: effectiveDays,
+    days,
     browserDistribution,
     machineDistribution,
     machineBrowserDistribution,
@@ -161,68 +169,47 @@ export const handleGetBrowserStats = async (c: Context) => {
 }
 
 /**
- * Handle the POST /browser request
- * @param c The Hono context
+ * Handle the POST /browser/set request
+ * @param req The incoming request
  */
-export const handleSetBrowser = async (c: Context) => {
-  const { browser: newBrowser, machine } = await c.req.json()
-  if (!newBrowser || typeof newBrowser !== 'string') {
-    c.status(400)
-    return c.text('Missing browser value')
+export const handleSetBrowser = async (req: Request) => {
+  const { browser, machine } = await readJson(req)
+  if (!browser || typeof browser !== 'string') {
+    return new Response('Missing browser value', { status: 400 })
   }
 
-  // Update via signal setter
-  browser(newBrowser)
+  // Persist first, so the in-memory value never gets ahead of the database
+  const entries = await query<BrowserEntry>(
+    'INSERT INTO browsers (browserKey, machineKey) VALUES (?, ?) RETURNING id, browserKey, machineKey, createdAt',
+    [browser, typeof machine === 'string' ? machine : 'unknown'],
+  ).catch(async (error) => {
+    // The insert may have been committed although its response got lost, so sync with what is stored before failing
+    await syncWithLatestEntry().catch(console.error)
+    throw error
+  })
+  setCurrentBrowser(entries[0])
 
-  // Persist to database
-  const entry = await db
-    .insert(browsersTable)
-    .values({
-      browserKey: newBrowser,
-      machineKey: machine ?? 'unknown',
-    })
-    .returning()
-
-  return c.json(entry)
-}
-
-/**
- * Enqueues a value to the given ReadableStream controller.
- * The value is encoded as a UTF-8 string and prepended with "data: ".
- * Each value is separated by two newline character.
- *
- * @param {ReadableStreamDefaultController<Uint8Array>} controller - The ReadableStream controller.
- * @param {string} value - The value to enqueue.
- */
-const enqueue = (controller: ReadableStreamDefaultController<Uint8Array>, value: string) => {
-  const encodedValue = new TextEncoder().encode(`data: ${value}\n\n`)
-  controller.enqueue(encodedValue)
+  return Response.json(entries.map(toResponseEntry))
 }
 
 /**
  * Handle the GET /browser/live request that sends events when the default browser changes
- * @param c The Hono context
+ * @param req The incoming request
  */
-export const handleLiveBrowser = (c: Context) => {
-  const body = new ReadableStream({
-    start(controller) {
-      const stopScope = effectScope(() => {
-        effect(() => {
-          try {
-            enqueue(controller, browser())
-          } catch (_) {
-            stopScope()
-          }
-        })
-      })
+export const handleLiveBrowser = (req: Request) => {
+  const body = new ReadableStream<string>({
+    start(client) {
+      client.enqueue(`data: ${current}\n\n`)
+      liveClients.add(client)
+      req.signal.addEventListener('abort', () => liveClients.delete(client))
     },
   })
 
-  // Set the headers
-  c.header('Access-Control-Allow-Origin', '*')
-  c.header('Content-Type', 'text/event-stream')
-  c.header('Cache-Control', 'no-cache')
-  c.header('Connection', 'keep-alive')
-
-  return c.body(body)
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    },
+  })
 }

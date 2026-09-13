@@ -1,7 +1,7 @@
-import type { Context } from '@hono/hono'
+import { readJson } from './http.ts'
 
 /// Check if the required environment variables are set
-const { TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID } = Deno.env.toObject()
+const { TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID } = Bun.env
 if (!TELEGRAM_BOT_TOKEN) throw new Error('Environment variable "TELEGRAM_BOT_TOKEN" is not set!')
 if (!TELEGRAM_CHAT_ID) throw new Error('Environment variable "TELEGRAM_CHAT_ID" is not set!')
 
@@ -29,18 +29,17 @@ const sendTelegramMessage = async (message: string) => {
 }
 
 /**
- * Handle the POST /broadcast request
- * @param c The Hono context
+ * Handle the POST /noti/broadcast request
+ * @param req The incoming request
  */
-export const handleBroadcastMessage = async (c: Context) => {
-  const { message } = await c.req.json()
+export const handleBroadcastMessage = async (req: Request) => {
+  const { message } = await readJson(req)
   if (!message || typeof message !== 'string') {
-    c.status(400)
-    return c.text('Please provide a message to broadcast.')
+    return new Response('Please provide a message to broadcast.', { status: 400 })
   }
 
   /// Broadcast via Telegram API
   const sent = await sendTelegramMessage(message)
 
-  return c.json({ sent })
+  return Response.json({ sent })
 }

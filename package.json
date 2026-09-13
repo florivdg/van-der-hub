@@ -1,0 +1,13 @@
+{
+  "name": "van-der-hub",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch main.ts",
+    "start": "bun main.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/bun": "^1.4.2"
+  }
+}
