@@ -7,10 +7,11 @@
 
 ### Cloudflare ###
 .wrangler
-.dev.vars
+.dev.vars*
 worker-configuration.d.ts
 
-.env
+.env*
+!.env.sample
 *.orig
 *.pyc
 *.swp

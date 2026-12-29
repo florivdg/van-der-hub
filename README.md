@@ -17,17 +17,28 @@ Make sure to set environment variables in a `.env` file, see `.env.sample` for a
 
 ## Deployment
 
-Set the secrets `TOKEN`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, then deploy:
+Put the secrets `TOKEN`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` into `.env.production` (ignored by git, and with nothing else in it), then deploy:
 
 ```shell
-bunx wrangler deploy --secrets-file <file>   # first deployment, a dotenv file with only these three secrets
-bun run deploy                               # afterwards
+bunx wrangler deploy --secrets-file .env.production   # first deployment
+bun run deploy                                        # afterwards
 ```
 
 ### Importing existing entries from Turso
 
-Import the entries right after the first deployment. This only works while the hub has no entries yet, so do it before anything calls `/browser/set`. It needs the `TURSO_*` variables and the deployed `TOKEN` in `.env`.
+The import only works while the hub has no entries yet, so follow this order:
 
-```shell
-bun run import https://van-der-hub.<subdomain>.workers.dev
-```
+1. Stop everything that calls `/browser/set` on the old service. Entries stored there after the import would be lost.
+2. Deploy the hub, but don't point any client to it yet.
+3. Put the `TURSO_*` variables and the deployed `TOKEN` into `.env` and run the import, which also verifies the result:
+
+   ```shell
+   bun run import https://van-der-hub.<subdomain>.workers.dev
+   ```
+
+4. Compare `/browser/get` of both services. The Deno version kept the current browser separately, so it may differ from the latest entry. If it does, set it once on the new hub.
+5. Point all clients to the new hub and turn them back on.
+
+If the verification fails, start over with `bunx wrangler delete`, which deletes the hub including its entries, and continue with step 2.
+
+An import can have up to 40,000 entries, since the Free plan only allows 100,000 row writes per day.

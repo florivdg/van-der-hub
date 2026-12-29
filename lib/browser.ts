@@ -1,9 +1,6 @@
 import { env } from 'cloudflare:workers'
+import { type BrowserEntry, isValidKey } from './entry.ts'
 import { readJson } from './http.ts'
-import type { BrowserEntry } from './hub.ts'
-
-/// The maximum number of entries returned by the public history, to save row reads
-const MAX_HISTORY_LIMIT = 100
 
 /**
  * Get the single hub instance. The location hint only matters for the very first call, which creates it.
@@ -34,7 +31,7 @@ export const handleGetBrowserHistory = async (req: Request) => {
     return Response.json({ error: 'Invalid limit parameter: must be an integer >= 1' }, { status: 400 })
   }
 
-  const entries = await getHub().getHistory(Math.min(limit, MAX_HISTORY_LIMIT))
+  const entries = await getHub().getHistory(limit)
   return Response.json(entries.map(toResponseEntry))
 }
 
@@ -50,8 +47,7 @@ export const handleGetBrowserStats = async (req: Request) => {
     return Response.json({ error: 'Invalid days parameter: must be "all" or an integer >= 1' }, { status: 400 })
   }
 
-  const { totalEntries, ...distributions } = await getHub().getStats(days)
-  return Response.json({ totalEntries, days, ...distributions })
+  return new Response(await getHub().getStatsJson(days), { headers: { 'Content-Type': 'application/json' } })
 }
 
 /**
@@ -63,8 +59,12 @@ export const handleSetBrowser = async (req: Request) => {
   if (!browser || typeof browser !== 'string') {
     return new Response('Missing browser value', { status: 400 })
   }
+  const machineKey = typeof machine === 'string' ? machine : 'unknown'
+  if (!isValidKey(browser) || !isValidKey(machineKey)) {
+    return new Response('Invalid browser or machine value', { status: 400 })
+  }
 
-  const entry = await getHub().setBrowser(browser, typeof machine === 'string' ? machine : 'unknown')
+  const entry = await getHub().setBrowser(browser, machineKey)
   return Response.json([toResponseEntry(entry)])
 }
 
@@ -73,11 +73,9 @@ export const handleSetBrowser = async (req: Request) => {
  * @param req The incoming request
  */
 export const handleImportBrowsers = async (req: Request) => {
-  const imported = await getHub().importEntries(await req.text())
-  if (imported === null) {
-    return Response.json({ error: 'There already are entries, import is only possible once' }, { status: 409 })
-  }
-  return Response.json({ imported })
+  const result = await getHub().importEntries(await req.text())
+  if ('error' in result) return Response.json({ error: result.error }, { status: result.status })
+  return Response.json(result)
 }
 
 /**
