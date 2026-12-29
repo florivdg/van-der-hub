@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers'
-import { type BrowserEntry, isValidKey } from './entry.ts'
+import { type BrowserEntry, MAX_IMPORT_LENGTH, isValidKey } from './entry.ts'
 import { readJson } from './http.ts'
 
 /**
@@ -73,7 +73,12 @@ export const handleSetBrowser = async (req: Request) => {
  * @param req The incoming request
  */
 export const handleImportBrowsers = async (req: Request) => {
-  const result = await getHub().importEntries(await req.text())
+  const json = await req.text()
+  if (json.length > MAX_IMPORT_LENGTH) {
+    return Response.json({ error: `Import too large, the maximum is ${MAX_IMPORT_LENGTH} characters` }, { status: 413 })
+  }
+
+  const result = await getHub().importEntries(json)
   if ('error' in result) return Response.json({ error: result.error }, { status: result.status })
   return Response.json(result)
 }

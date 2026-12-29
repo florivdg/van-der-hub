@@ -39,6 +39,8 @@ The import only works while the hub has no entries yet, so follow this order:
 4. Compare `/browser/get` of both services. The Deno version kept the current browser separately, so it may differ from the latest entry. If it does, set it once on the new hub.
 5. Point all clients to the new hub and turn them back on.
 
-If the verification fails, start over with `bunx wrangler delete`, which deletes the hub including its entries, and continue with step 2.
+If the script fails after the import itself, for example because of a network error, repeat only the verification with `bun run import <url> --verify-only`.
 
-An import can have up to 40,000 entries, since the Free plan only allows 100,000 row writes per day.
+If the hub really doesn't match Turso, start over with `bunx wrangler delete`, which deletes the hub including its entries, and continue with step 2. The Free plan allows 100,000 row writes per day and each entry costs one, so with a large history wait until 00:00 UTC before a third attempt.
+
+An import can have up to 40,000 entries and 15 million characters of JSON.

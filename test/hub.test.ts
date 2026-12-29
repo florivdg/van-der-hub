@@ -108,10 +108,13 @@ test('rejects invalid imports and still accepts a corrected one', async () => {
     { id: 0 },
     { id: 1.5 },
     { id: 1 }, // duplicate
+    { id: Number.MAX_SAFE_INTEGER },
     { browserKey: '' },
     { browserKey: null },
     { browserKey: 'a\n\ndata: b' },
     { machineKey: 'x'.repeat(201) },
+    { machineKey: '\ud800' }, // malformed Unicode
+    { createdAt: 0 },
     { createdAt: 'not-a-date' },
     { createdAt: Date.now() }, // milliseconds
   ]
@@ -126,62 +129,128 @@ test('rejects invalid imports and still accepts a corrected one', async () => {
   expect((await post('/browser/import', [valid])).status).toBe(200)
 })
 
-test('keeps the largest allowed import within the daily write limit', async () => {
+test('rejects imports that are too large to be passed to the hub', async () => {
+  const res = await request('/browser/import', { method: 'POST', headers: AUTH, body: 'ü'.repeat(15_000_001) })
+  expect(res.status).toBe(413)
+  const largest = await request('/browser/import', { method: 'POST', headers: AUTH, body: '\u4e00'.repeat(15_000_000) })
+  expect(largest.status).toBe(400)
+})
+
+test('allows the largest import twice within the daily write limit', async () => {
   const entries = Array.from({ length: 40_001 }, (_, i) => ({
     id: i + 1,
     browserKey: 'b',
     machineKey: 'm',
-    createdAt: i * 600,
+    createdAt: i + 1,
   }))
   expect((await post('/browser/import', entries)).status).toBe(400)
 
   const written = await runInDurableObject(getHub(), async (hub, { storage }) => {
-    const exec = vi.spyOn(storage.sql, 'exec')
+    const [exec, put] = [vi.spyOn(storage.sql, 'exec'), vi.spyOn(storage.kv, 'put')]
     expect(hub.importEntries(JSON.stringify(entries.slice(1)))).toEqual({ imported: 40_000 })
-    return exec.mock.results.reduce((sum, { value }) => sum + value.rowsWritten, 0)
+    return exec.mock.results.reduce((sum, { value }) => sum + value.rowsWritten, 0) + put.mock.calls.length
   })
-  expect(written).toBeGreaterThan(0)
-  expect(written).toBeLessThanOrEqual(80_000)
+  expect(written).toBe(40_040)
 })
 
-test('reads few rows regardless of the size of the history', async () => {
+test('stores entries with the longest keys in chunks and only rewrites the last one', async () => {
+  // Every key is unique and needs 2 bytes per character
+  const entries = Array.from({ length: 2500 }, (_, i) => ({
+    id: i + 1,
+    browserKey: String(i).padStart(200, '\u4e00'),
+    machineKey: String(i).padStart(200, '\u4e01'),
+    createdAt: i + 1,
+  }))
+  expect((await post('/browser/import', entries)).status).toBe(200)
+
+  await runInDurableObject(getHub(), async (hub, { storage }) => {
+    expect([...storage.kv.list()].map(([key]) => key)).toEqual(['entries:000000', 'entries:000001', 'entries:000002'])
+    const put = vi.spyOn(storage.kv, 'put')
+    hub.setBrowser('safari', 'mini')
+    expect(put.mock.calls.map(([key]) => key)).toEqual(['entries:000002'])
+  })
+
+  await evictDurableObject(getHub())
+  expect(await getJson('/browser/stats?days=all')).toMatchObject({ totalEntries: 2501 })
+  expect(await getJson('/browser/history?limit=2')).toMatchObject([
+    { id: 2501, browserKey: 'safari' },
+    { id: 2500, browserKey: entries[2499].browserKey },
+  ])
+})
+
+test('starts a new chunk once the last one is full', async () => {
+  const entries = Array.from({ length: 1000 }, (_, i) => ({
+    id: i + 1,
+    browserKey: 'b',
+    machineKey: 'm',
+    createdAt: 1,
+  }))
+  await post('/browser/import', entries)
+  await post('/browser/set', { browser: 'safari' })
+
+  await evictDurableObject(getHub())
+  expect(await getJson('/browser/get')).toEqual({ browser: 'safari' })
+  expect(await getJson('/browser/stats?days=all')).toMatchObject({ totalEntries: 1001 })
+  await runInDurableObject(getHub(), async (_, { storage }) => {
+    expect([...storage.kv.list<unknown[]>()].map(([, chunk]) => chunk.length)).toEqual([1000, 1])
+  })
+})
+
+test('keeps the state unchanged when storing fails', async () => {
+  await post('/browser/set', { browser: 'safari' })
+  const [stats, history] = [await getJson('/browser/stats'), await getJson('/browser/history')]
+
+  await runInDurableObject(getHub(), async (hub, { storage }) => {
+    vi.spyOn(storage.kv, 'put').mockImplementation(() => {
+      throw new Error('storage failed')
+    })
+    expect(() => hub.setBrowser('chrome', 'mini')).toThrow('storage failed')
+    expect(storage.sql.exec('SELECT * FROM browsers').toArray()).toHaveLength(1)
+  })
+  expect(await getJson('/browser/stats')).toEqual(stats)
+  expect(await getJson('/browser/history')).toEqual(history)
+})
+
+test('answers public requests without touching the storage', async () => {
+  // Mostly one entry per hour, but with 1,000 at once and some that are out of order or in the future
   const now = nowInSeconds()
   const entries = Array.from({ length: 5000 }, (_, i) => ({
     id: i + 1,
     browserKey: `b${i % 3}`,
-    machineKey: 'm',
-    createdAt: now - (5000 - i) * 3600,
+    machineKey: `m${i % 2}`,
+    createdAt: i < 1000 ? now - 7 * DAY + 60 : now - (((i * 7) % 5000) - 10) * 3600,
   }))
   await post('/browser/import', entries)
 
   await runInDurableObject(getHub(), async (hub, { storage }) => {
-    const exec = vi.spyOn(storage.sql, 'exec')
-    const readRows = () => exec.mock.results.reduce((sum, { value }) => sum + value.rowsRead, 0)
+    const spies = [vi.spyOn(storage.sql, 'exec'), vi.spyOn(storage.kv, 'get'), vi.spyOn(storage.kv, 'list')]
 
-    // Compare with counting all entries, for ranges that start in the middle of a day
     for (const days of [1, 7, 30, 100, 10_000, 1e15, 'all'] as const) {
       const threshold = days === 'all' ? 0 : nowInSeconds() - days * DAY
       const covered = entries.filter(({ createdAt }) => createdAt > threshold)
       const expected: Record<string, number> = {}
       for (const { browserKey } of covered) expected[browserKey] = (expected[browserKey] ?? 0) + 1
 
-      exec.mockClear()
       const stats = hub.getStats(days)
       expect(stats.totalEntries).toBe(covered.length)
       expect({ ...stats.browserDistribution }).toEqual(expected)
       const dates = Object.keys(stats.timeSeriesDistribution)
       expect(dates).toEqual(dates.toSorted().reverse())
-      // There are 24 entries per day, only those of the first day may be read
-      expect(readRows()).toBeLessThanOrEqual(24 * 4)
     }
+    expect(hub.getHistory(1000)).toEqual(entries.slice(-100).reverse())
+    expect(hub.getBrowser()).toBe(entries[4999].browserKey)
 
-    exec.mockClear()
-    expect(hub.getHistory(100)).toHaveLength(100)
-    expect(readRows()).toBe(0)
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled()
   })
 })
 
-test('keeps totals and history across an eviction', async () => {
+test('does not publish additional properties of imported entries', async () => {
+  const entry = { id: 1, browserKey: 'safari', machineKey: 'mini', createdAt: 1 }
+  await post('/browser/import', [{ ...entry, privateNote: 'secret' }])
+  expect(await getJson('/browser/history')).toEqual([{ ...entry, createdAt: '1970-01-01T00:00:01.000Z' }])
+})
+
+test('keeps stats and history across an eviction', async () => {
   await post('/browser/set', { browser: 'safari', machine: 'mini' })
   await post('/browser/set', { browser: 'chrome', machine: 'mini' })
   const [stats, history] = [await getJson('/browser/stats'), await getJson('/browser/history')]
@@ -223,7 +292,12 @@ test('stops the heartbeat with the last live client', async () => {
 })
 
 test('caps the public history', async () => {
-  const entries = Array.from({ length: 150 }, (_, i) => ({ id: i + 1, browserKey: 'b', machineKey: 'm', createdAt: i }))
+  const entries = Array.from({ length: 150 }, (_, i) => ({
+    id: i + 1,
+    browserKey: 'b',
+    machineKey: 'm',
+    createdAt: i + 1,
+  }))
   await post('/browser/import', entries)
   expect(await getJson('/browser/history')).toHaveLength(10)
   expect(await getJson('/browser/history?limit=1000')).toHaveLength(100)

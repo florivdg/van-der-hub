@@ -4,20 +4,23 @@ import { type BrowserEntry, parseEntries } from './entry.ts'
 /// The browser used when no entry has been stored yet
 const DEFAULT_BROWSER = 'com.apple.Safari'
 
-/// How many of the most recent entries are kept in memory, which is also the maximum the history returns
+/// The maximum number of entries the history returns
 const MAX_HISTORY = 100
 
 /// How often a comment is sent to live clients, so proxies keep the connections open (in ms)
 const HEARTBEAT_INTERVAL = 25_000
 
-/// The storage key of the daily totals
-const TOTALS_KEY = 'dailyTotals'
+/// How many entries a chunk holds. Even with the longest keys a chunk stays far below the 8 MB limit per record.
+const CHUNK_SIZE = 1000
 
-/// How often a browser was set on a machine
-type Group = { browserKey: string; machineKey: string; count: number }
+/// The prefix of the storage keys of all chunks
+const CHUNK_PREFIX = 'entries:'
 
-/// The groups of each day (yyyy-mm-dd), the most recently used one first
-type DailyTotals = Map<string, Group[]>
+/**
+ * Get the storage key of a chunk, padded so the keys sort in the order of the chunks
+ * @param index The index of the chunk
+ */
+const getChunkKey = (index: number) => `${CHUNK_PREFIX}${String(index).padStart(6, '0')}`
 
 /// Counts keyed by name
 type Distribution = Record<string, number>
@@ -37,32 +40,12 @@ export type BrowserStats = {
 const createDictionary = <T>(): Record<string, T> => Object.create(null)
 
 /**
- * Add to the count of a key in a distribution
+ * Increment the count of a key in a distribution
  * @param distribution The counts keyed by name
  * @param key The key to count
- * @param count The amount to add
  */
-const add = (distribution: Distribution, key: string, count: number) => {
-  distribution[key] = (distribution[key] ?? 0) + count
-}
-
-/**
- * Get the UTC day of a timestamp as yyyy-mm-dd
- * @param timestamp The Unix timestamp in seconds
- */
-const toDay = (timestamp: number) => new Date(timestamp * 1000).toISOString().slice(0, 10)
-
-/**
- * Count an entry in the daily totals
- * @param totals The totals to update
- * @param entry The entry to count
- */
-const countEntry = (totals: DailyTotals, { browserKey, machineKey, createdAt }: BrowserEntry) => {
-  const day = toDay(createdAt)
-  const groups = totals.get(day) ?? []
-  const isSameGroup = (group: Group) => group.browserKey === browserKey && group.machineKey === machineKey
-  const count = (groups.find(isSameGroup)?.count ?? 0) + 1
-  totals.set(day, [{ browserKey, machineKey, count }, ...groups.filter((group) => !isSameGroup(group))])
+const increment = (distribution: Distribution, key: string) => {
+  distribution[key] = (distribution[key] ?? 0) + 1
 }
 
 const encoder = new TextEncoder()
@@ -71,15 +54,13 @@ const encoder = new TextEncoder()
  * The single instance that owns the current browser, its history and all live streams.
  * It is only billed while handling requests or while at least one live client is connected.
  *
- * The public routes are answered from memory as far as possible, and what is loaded on wake-up does not grow with the
- * history. That way the daily request limit is reached before the row read limit, which would take down the instance.
+ * Entries are stored twice: as rows of the browsers table, and in chunks that load the whole history with one row read
+ * per 1,000 entries on wake-up. The public routes are answered from memory only, so no amount of requests can use up the
+ * daily row reads, which would take down the instance.
  */
 export class Hub extends DurableObject<Env> {
-  /// The most recent entries, newest first
-  private recent: BrowserEntry[]
-
-  /// Totals of all entries, stored as a single record next to the entries they are computed from
-  private totals: DailyTotals
+  /// All entries, sorted by id
+  private entries: BrowserEntry[]
 
   /// Streams of all connected live clients
   private liveClients = new Set<ReadableStreamDefaultController<Uint8Array>>()
@@ -95,18 +76,16 @@ export class Hub extends DurableObject<Env> {
         browserKey TEXT NOT NULL,
         machineKey TEXT NOT NULL,
         createdAt INTEGER DEFAULT (unixepoch()) NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS browsers_createdAt ON browsers (createdAt);
+      )
     `)
-    this.recent = this.loadRecent()
-    this.totals = ctx.storage.kv.get<DailyTotals>(TOTALS_KEY) ?? new Map()
+    this.entries = [...ctx.storage.kv.list<BrowserEntry[]>({ prefix: CHUNK_PREFIX })].flatMap(([, chunk]) => chunk)
   }
 
   /**
    * Get the current default browser, which is the one of the most recent entry
    */
   getBrowser() {
-    return this.recent[0]?.browserKey ?? DEFAULT_BROWSER
+    return this.entries.at(-1)?.browserKey ?? DEFAULT_BROWSER
   }
 
   /**
@@ -128,11 +107,11 @@ export class Hub extends DurableObject<Env> {
   }
 
   /**
-   * Get the most recent entries
+   * Get the most recent entries, newest first
    * @param limit The maximum number of entries, capped at 100
    */
   getHistory(limit: number) {
-    return this.recent.slice(0, limit)
+    return this.entries.slice(-Math.min(limit, MAX_HISTORY)).reverse()
   }
 
   /**
@@ -141,46 +120,29 @@ export class Hub extends DurableObject<Env> {
    */
   getStats(days: number | 'all'): BrowserStats {
     const threshold = days === 'all' ? 0 : Math.max(0, Math.floor(Date.now() / 1000) - days * 86400)
-    const firstDay = toDay(threshold)
+    // Newest first, imported entries are not necessarily in the order of their ids
+    const entries = this.entries
+      .filter(({ createdAt }) => createdAt > threshold)
+      .reverse()
+      .sort((a, b) => b.createdAt - a.createdAt)
 
     const stats: BrowserStats = {
-      totalEntries: 0,
+      totalEntries: entries.length,
       browserDistribution: createDictionary(),
       machineDistribution: createDictionary(),
       machineBrowserDistribution: createDictionary(),
       timeSeriesDistribution: createDictionary(),
     }
-    const addGroups = (day: string, groups: Iterable<Group>) => {
-      for (const { browserKey, machineKey, count } of groups) {
-        stats.machineBrowserDistribution[machineKey] ??= createDictionary()
-        stats.timeSeriesDistribution[day] ??= createDictionary()
+    for (const { browserKey, machineKey, createdAt } of entries) {
+      const day = new Date(createdAt * 1000).toISOString().slice(0, 10)
+      stats.machineBrowserDistribution[machineKey] ??= createDictionary()
+      stats.timeSeriesDistribution[day] ??= createDictionary()
 
-        stats.totalEntries += count
-        add(stats.browserDistribution, browserKey, count)
-        add(stats.machineDistribution, machineKey, count)
-        add(stats.machineBrowserDistribution[machineKey], browserKey, count)
-        add(stats.timeSeriesDistribution[day], browserKey, count)
-      }
+      increment(stats.browserDistribution, browserKey)
+      increment(stats.machineDistribution, machineKey)
+      increment(stats.machineBrowserDistribution[machineKey], browserKey)
+      increment(stats.timeSeriesDistribution[day], browserKey)
     }
-
-    // All days after the first one are fully covered, so their totals can be used
-    const fullDays = [...this.totals].filter(([day]) => day > firstDay).sort(([a], [b]) => (a < b ? 1 : -1))
-    for (const [day, groups] of fullDays) addGroups(day, groups)
-
-    // The first day is only partly covered, so its entries have to be counted
-    if (this.totals.has(firstDay)) {
-      const nextDay = (Math.floor(threshold / 86400) + 1) * 86400
-      const groups = this.ctx.storage.sql.exec<Group>(
-        `SELECT browserKey, machineKey, COUNT(*) AS count
-         FROM browsers WHERE createdAt > ? AND createdAt < ?
-         GROUP BY browserKey, machineKey
-         ORDER BY MAX(createdAt) DESC`,
-        threshold,
-        nextDay,
-      )
-      addGroups(firstDay, groups)
-    }
-
     return stats
   }
 
@@ -198,7 +160,7 @@ export class Hub extends DurableObject<Env> {
    * @param json The entries as JSON array, parsed here because the Worker itself only has 10 ms of CPU time
    */
   importEntries(json: string): { imported: number } | { error: string; status: 400 | 409 } {
-    if (this.recent.length > 0) {
+    if (this.entries.length > 0) {
       return { error: 'There already are entries, import is only possible once', status: 409 }
     }
 
@@ -239,38 +201,26 @@ export class Hub extends DurableObject<Env> {
   }
 
   /**
-   * Load the most recent entries, newest first
-   */
-  private loadRecent() {
-    return this.ctx.storage.sql
-      .exec<BrowserEntry>(
-        'SELECT id, browserKey, machineKey, createdAt FROM browsers ORDER BY id DESC LIMIT ?',
-        MAX_HISTORY,
-      )
-      .toArray()
-  }
-
-  /**
-   * Store entries together with the updated totals, then notify all live clients if the browser changed.
+   * Store entries as rows and in chunks, then notify all live clients if the browser changed.
    * The in-memory state is only replaced once everything has been written.
-   * @param insert Inserts the entries and returns them
+   * @param insert Inserts the entries and returns them, sorted by id
    */
   private store(insert: () => BrowserEntry[]) {
     const previous = this.getBrowser()
-    const totals = structuredClone(this.totals)
-    const entries = this.ctx.storage.transactionSync(() => {
+    const { inserted, entries } = this.ctx.storage.transactionSync(() => {
       const inserted = insert()
-      // Oldest first, so the most recently used group of a day ends up in front
-      for (const entry of inserted.toSorted((a, b) => a.createdAt - b.createdAt)) countEntry(totals, entry)
-      this.ctx.storage.kv.put(TOTALS_KEY, totals)
-      return inserted
+      const entries = [...this.entries, ...inserted]
+      // Full chunks never change, so only the ones from the last chunk on have to be written
+      for (let index = Math.floor(this.entries.length / CHUNK_SIZE); index * CHUNK_SIZE < entries.length; index++) {
+        this.ctx.storage.kv.put(getChunkKey(index), entries.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE))
+      }
+      return { inserted, entries }
     })
-    this.totals = totals
-    this.recent = [...entries, ...this.recent].sort((a, b) => b.id - a.id).slice(0, MAX_HISTORY)
+    this.entries = entries
 
     const current = this.getBrowser()
     if (current !== previous) this.broadcast(`data: ${current}\n\n`)
-    return entries
+    return inserted
   }
 
   /**
