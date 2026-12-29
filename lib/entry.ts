@@ -62,5 +62,5 @@ export const parseEntries = (json: string): BrowserEntry[] | string => {
     if (!isIntegerWithin(createdAt, 1, MAX_TIMESTAMP)) return `Entry ${index} has an invalid createdAt`
     parsed.set(id, { id, browserKey, machineKey, createdAt })
   }
-  return [...parsed.values()].sort((a, b) => a.id - b.id)
+  return [...parsed.values()].toSorted((a, b) => a.id - b.id)
 }

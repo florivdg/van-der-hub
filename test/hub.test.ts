@@ -10,6 +10,8 @@ const post = (path: string, body: unknown, headers: HeadersInit = AUTH) =>
   request(path, { method: 'POST', headers, body: JSON.stringify(body) })
 const getJson = async (path: string) => (await request(path)).json()
 const getHub = () => env.HUB.get(env.HUB.idFromName('hub'))
+/// The bracket notation allows access to the private property
+const hasHeartbeat = () => runInDurableObject(getHub(), async (hub) => hub['heartbeat'] !== null)
 const nowInSeconds = () => Math.floor(Date.now() / 1000)
 
 /// Open the live stream and return a function that reads its next chunk
@@ -235,9 +237,9 @@ test('answers public requests without touching the storage', async () => {
       expect(stats.totalEntries).toBe(covered.length)
       expect({ ...stats.browserDistribution }).toEqual(expected)
       const dates = Object.keys(stats.timeSeriesDistribution)
-      expect(dates).toEqual(dates.toSorted().reverse())
+      expect(dates).toEqual(dates.toSorted().toReversed())
     }
-    expect(hub.getHistory(1000)).toEqual(entries.slice(-100).reverse())
+    expect(hub.getHistory(1000)).toEqual(entries.slice(-100).toReversed())
     expect(hub.getBrowser()).toBe(entries[4999].browserKey)
 
     for (const spy of spies) expect(spy).not.toHaveBeenCalled()
@@ -268,7 +270,8 @@ test('counts names that are also object properties', async () => {
   const text = await (await request('/browser/stats')).text()
   expect(text).toContain('"machineDistribution":{"__proto__":2,"constructor":1}')
   expect(text).toContain('"browserDistribution":{"toString":3}')
-  expect(({} as Record<string, unknown>).toString).toBe(Object.prototype.toString)
+  // Would fail if Object.prototype.toString had been overwritten
+  expect(typeof Object.prototype.toString).toBe('function')
 })
 
 test('rejects keys that would break the live stream', async () => {
@@ -280,8 +283,6 @@ test('rejects keys that would break the live stream', async () => {
 })
 
 test('stops the heartbeat with the last live client', async () => {
-  // biome-ignore lint/complexity/useLiteralKeys: the bracket notation allows access to the private property
-  const hasHeartbeat = () => runInDurableObject(getHub(), async (hub) => hub['heartbeat'] !== null)
   const [a, b] = [await openLive(), await openLive()]
   await Promise.all([a.next(), b.next()])
 

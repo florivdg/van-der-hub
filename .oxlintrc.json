@@ -1,0 +1,10 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "import", "promise", "vitest"],
+  "categories": { "correctness": "error", "suspicious": "error" },
+  "rules": {
+    // Parsed JSON has to be cast somewhere
+    "typescript/no-unsafe-type-assertion": "off"
+  },
+  "options": { "typeAware": true, "reportUnusedDisableDirectives": "error" }
+}

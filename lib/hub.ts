@@ -111,7 +111,7 @@ export class Hub extends DurableObject<Env> {
    * @param limit The maximum number of entries, capped at 100
    */
   getHistory(limit: number) {
-    return this.entries.slice(-Math.min(limit, MAX_HISTORY)).reverse()
+    return this.entries.slice(-Math.min(limit, MAX_HISTORY)).toReversed()
   }
 
   /**
@@ -123,8 +123,8 @@ export class Hub extends DurableObject<Env> {
     // Newest first, imported entries are not necessarily in the order of their ids
     const entries = this.entries
       .filter(({ createdAt }) => createdAt > threshold)
-      .reverse()
-      .sort((a, b) => b.createdAt - a.createdAt)
+      .toReversed()
+      .toSorted((a, b) => b.createdAt - a.createdAt)
 
     const stats: BrowserStats = {
       totalEntries: entries.length,
@@ -207,20 +207,19 @@ export class Hub extends DurableObject<Env> {
    */
   private store(insert: () => BrowserEntry[]) {
     const previous = this.getBrowser()
-    const { inserted, entries } = this.ctx.storage.transactionSync(() => {
-      const inserted = insert()
-      const entries = [...this.entries, ...inserted]
+    const previousCount = this.entries.length
+    this.entries = this.ctx.storage.transactionSync(() => {
+      const entries = [...this.entries, ...insert()]
       // Full chunks never change, so only the ones from the last chunk on have to be written
-      for (let index = Math.floor(this.entries.length / CHUNK_SIZE); index * CHUNK_SIZE < entries.length; index++) {
+      for (let index = Math.floor(previousCount / CHUNK_SIZE); index * CHUNK_SIZE < entries.length; index++) {
         this.ctx.storage.kv.put(getChunkKey(index), entries.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE))
       }
-      return { inserted, entries }
+      return entries
     })
-    this.entries = entries
 
     const current = this.getBrowser()
     if (current !== previous) this.broadcast(`data: ${current}\n\n`)
-    return inserted
+    return this.entries.slice(previousCount)
   }
 
   /**
