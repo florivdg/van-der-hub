@@ -2,10 +2,16 @@
 # Created by https://www.toptal.com/developers/gitignore/api/visualstudiocode,macos,deno
 # Edit at https://www.toptal.com/developers/gitignore?templates=visualstudiocode,macos,deno
 
-### Deno ###
+### Node ###
 /node_modules
 
-.env
+### Cloudflare ###
+.wrangler
+.dev.vars*
+worker-configuration.d.ts
+
+.env*
+!.env.sample
 *.orig
 *.pyc
 *.swp
@@ -63,9 +69,3 @@ Temporary Items
 .ionide
 
 # End of https://www.toptal.com/developers/gitignore/api/visualstudiocode,macos,deno
-
-# Custom rules (everything added below won't be overriden by 'Generate .gitignore File' if you use 'Update' option)
-
-default_browser
-default_browser-shm
-default_browser-wal

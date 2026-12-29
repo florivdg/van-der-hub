@@ -1,6 +1,4 @@
 {
-  "deno.enable": true,
-
   "[typescript]": {
     "editor.defaultFormatter": "biomejs.biome"
   },

@@ -1,34 +1,42 @@
-import { Hono } from '@hono/hono'
-import { HTTPException } from '@hono/hono/http-exception'
-import { browserRouter, notiRouter } from './lib/router.ts'
+import {
+  handleGetBrowser,
+  handleGetBrowserHistory,
+  handleGetBrowserStats,
+  handleImportBrowsers,
+  handleLiveBrowser,
+  handleSetBrowser,
+} from './lib/browser.ts'
+import { type Handler, handleCorsPreflight, withBearerAuth, withCors } from './lib/http.ts'
+import { handleBroadcastMessage } from './lib/noti.ts'
 
-// Create a new Hono instance
-const app = new Hono()
+export { Hub } from './lib/hub.ts'
 
-// Use the router middleware
-app.route('/browser', browserRouter)
-app.route('/noti', notiRouter)
+// Define the routes, unknown ones never reach the hub
+const routes = new Map<string, Handler>([
+  ['GET /browser/get', handleGetBrowser],
+  ['POST /browser/set', withBearerAuth(handleSetBrowser)],
+  ['GET /browser/live', withCors(handleLiveBrowser)],
+  ['OPTIONS /browser/live', handleCorsPreflight],
+  ['GET /browser/history', handleGetBrowserHistory],
+  ['GET /browser/stats', withCors(handleGetBrowserStats)],
+  ['OPTIONS /browser/stats', handleCorsPreflight],
+  ['POST /browser/import', withBearerAuth(handleImportBrowsers)],
+  ['POST /noti/broadcast', withBearerAuth(handleBroadcastMessage)],
+])
 
-// Add a not found route
-app.notFound((c) => {
-  return c.json({ success: false, message: '404 Not Found' })
-})
+export default {
+  async fetch(req) {
+    const handler = routes.get(`${req.method} ${new URL(req.url).pathname}`)
 
-// Add an error handler
-app.use(async (c, next) => {
-  try {
-    await next()
-  } catch (err) {
-    if (err instanceof HTTPException) {
-      c.status(err.status ?? 500)
-      return c.json({
-        success: false,
-        message: err.message ?? 'An unknown error occurred',
-      })
+    // Answer all unknown routes with a JSON 404
+    if (!handler) return Response.json({ success: false, message: '404 Not Found' }, { status: 404 })
+
+    // Log unexpected errors and answer with a JSON 500
+    try {
+      return await handler(req)
+    } catch (error) {
+      console.error(error)
+      return Response.json({ success: false, message: 'Internal Server Error' }, { status: 500 })
     }
-  }
-})
-
-// Start the server
-const port = 8000
-Deno.serve({ port }, app.fetch)
+  },
+} satisfies ExportedHandler<Env>

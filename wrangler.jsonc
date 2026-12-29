@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "van-der-hub",
+  "main": "main.ts",
+  "compatibility_date": "2026-12-29",
+
+  // A single Durable Object holds the current browser, the history and all live streams
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  "exports": { "Hub": { "type": "durable-object", "storage": "sqlite" } },
+
+  // Set these with `wrangler secret put <name>`, deploys fail while one is missing
+  "secrets": { "required": ["TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"] },
+
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true }
+}
