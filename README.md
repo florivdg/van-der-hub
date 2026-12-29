@@ -10,7 +10,8 @@ It runs as a Cloudflare Worker with a single Durable Object, which keeps the bro
 bun install
 bun run dev        # local server with local storage
 bun run test
-bun run typecheck
+bun run typecheck  # also generates the types the linter needs
+bun run check      # formatting and linting, `bun run format` fixes the formatting
 ```
 
 Make sure to set environment variables in a `.env` file, see `.env.sample` for an example. Wrangler loads it automatically.

@@ -40,7 +40,7 @@ const { totalEntries } = await fetchHub<{ totalEntries: number }>('/browser/stat
 const history = await fetchHub<(Omit<Entry, 'createdAt'> & { createdAt: string })[]>('/browser/history?limit=100')
 const expectedHistory = source
   .slice(-100)
-  .reverse()
+  .toReversed()
   .map((entry) => ({ ...entry, createdAt: new Date(entry.createdAt * 1000).toISOString() }))
 
 const serialize = (entries: typeof history) =>
