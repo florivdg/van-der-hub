@@ -2,8 +2,13 @@
 # Created by https://www.toptal.com/developers/gitignore/api/visualstudiocode,macos,deno
 # Edit at https://www.toptal.com/developers/gitignore?templates=visualstudiocode,macos,deno
 
-### Deno ###
+### Node ###
 /node_modules
+
+### Cloudflare ###
+.wrangler
+.dev.vars
+worker-configuration.d.ts
 
 .env
 *.orig

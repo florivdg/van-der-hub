@@ -1,19 +1,15 @@
+import { env } from 'cloudflare:workers'
 import { readJson } from './http.ts'
-
-/// Check if the required environment variables are set
-const { TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID } = Bun.env
-if (!TELEGRAM_BOT_TOKEN) throw new Error('Environment variable "TELEGRAM_BOT_TOKEN" is not set!')
-if (!TELEGRAM_CHAT_ID) throw new Error('Environment variable "TELEGRAM_CHAT_ID" is not set!')
 
 /**
  * Sends a message to a Telegram chat using the provided bot token and chat ID.
  * @param message - The message to be sent.
- * @throws Error if the Telegram bot token or chat ID is not provided, or if the message fails to send.
+ * @returns Whether Telegram accepted the message
  */
 const sendTelegramMessage = async (message: string) => {
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`
   const payload = {
-    chat_id: TELEGRAM_CHAT_ID,
+    chat_id: env.TELEGRAM_CHAT_ID,
     text: message,
   }
 

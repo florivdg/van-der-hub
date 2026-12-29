@@ -1,11 +1,7 @@
-import { timingSafeEqual } from 'node:crypto'
+import { env } from 'cloudflare:workers'
 
-/// A route handler as passed to Bun.serve
-type Handler = (req: Request) => Response | Promise<Response>
-
-/// Check if the required environment variables are set
-const TOKEN = Bun.env.TOKEN
-if (!TOKEN) throw new Error('Environment variable "TOKEN" is not set!')
+/// A route handler
+export type Handler = (req: Request) => Response | Promise<Response>
 
 /// The origins allowed to access CORS-enabled routes
 const ALLOWED_ORIGINS = ['http://localhost:4321', 'https://flori.dev']
@@ -14,8 +10,7 @@ const ALLOWED_ORIGINS = ['http://localhost:4321', 'https://flori.dev']
  * Hash a value, so tokens of different lengths can be compared in constant time
  * @param value The value to hash
  */
-const digest = (value: string) => new Bun.CryptoHasher('sha256').update(value).digest()
-const expectedTokenDigest = digest(TOKEN)
+const digest = (value: string) => crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
 
 /**
  * Wrap a handler so it only runs for requests carrying the correct bearer token
@@ -23,9 +18,12 @@ const expectedTokenDigest = digest(TOKEN)
  */
 export const withBearerAuth =
   (handler: Handler): Handler =>
-  (req) => {
+  async (req) => {
+    // Fail closed, an unset secret must never match
+    if (!env.TOKEN) throw new Error('Secret "TOKEN" is not set!')
+
     const token = req.headers.get('Authorization')?.match(/^Bearer\s+(.+)$/i)?.[1]
-    if (!token || !timingSafeEqual(digest(token), expectedTokenDigest)) {
+    if (!token || !crypto.subtle.timingSafeEqual(await digest(token), await digest(env.TOKEN))) {
       return Response.json(
         { success: false, message: 'Unauthorized' },
         { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } },
@@ -55,8 +53,10 @@ export const withCors =
   (handler: Handler): Handler =>
   async (req) => {
     const res = await handler(req)
-    setCorsHeaders(req, res.headers)
-    return res
+    // Copy the response, since the headers of responses from the hub are immutable
+    const copy = new Response(res.body, res)
+    setCorsHeaders(req, copy.headers)
+    return copy
   }
 
 /**

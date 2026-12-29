@@ -2,21 +2,32 @@
 
 This tool serves as a central hub for utilities and dynamic server-based features on my personal website, flori.dev.
 
+It runs as a Cloudflare Worker with a single Durable Object, which keeps the browser history in its own SQLite storage and serves all live streams. It is built to stay within the Workers Free plan.
+
 ## Usage
 
 ```shell
-bun run dev    # watch mode
-bun run start
+bun install
+bun run dev        # local server with local storage
+bun run test
+bun run typecheck
 ```
 
-Make sure to set environment variables in a `.env` file, see `.env.sample` for an example. Bun loads it automatically.
+Make sure to set environment variables in a `.env` file, see `.env.sample` for an example. Wrangler loads it automatically.
 
 ## Deployment
 
-The service runs as a single Docker container, browser entries are stored in Turso (see `schema.sql`).
+Set the secrets `TOKEN`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, then deploy:
 
 ```shell
-docker compose up -d --build
+bunx wrangler deploy --secrets-file <file>   # first deployment, a dotenv file with only these three secrets
+bun run deploy                               # afterwards
 ```
 
-The container listens on `127.0.0.1:8000`, put a reverse proxy in front of it for TLS.
+### Importing existing entries from Turso
+
+Import the entries right after the first deployment. This only works while the hub has no entries yet, so do it before anything calls `/browser/set`. It needs the `TURSO_*` variables and the deployed `TOKEN` in `.env`.
+
+```shell
+bun run import https://van-der-hub.<subdomain>.workers.dev
+```

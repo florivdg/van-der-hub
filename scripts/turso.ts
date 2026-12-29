@@ -1,5 +1,5 @@
 /// Check if the required environment variables are set
-const { TURSO_DATABASE_URL, TURSO_AUTH_TOKEN } = Bun.env
+const { TURSO_DATABASE_URL, TURSO_AUTH_TOKEN } = process.env
 if (!TURSO_DATABASE_URL) throw new Error('Environment variable "TURSO_DATABASE_URL" is not set!')
 if (!TURSO_AUTH_TOKEN) throw new Error('Environment variable "TURSO_AUTH_TOKEN" is not set!')
 
